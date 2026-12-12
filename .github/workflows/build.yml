@@ -1,45 +1,99 @@
 name: Build and Release
 
+# Upload a CircleSearch zip (any name containing "circle", e.g. CircleSearch.zip
+# or CircleSearch_1.zip) to the repo root. This workflow unzips it, builds the
+# debug APK and publishes it on the Releases page.
+
 on:
   push:
-    branches: ['**']
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Unzip the project
+      - name: Find and unzip the project
         run: |
           set -e
-          ZIP=$(ls *.zip 2>/dev/null | head -n 1 || true)
-          if [ -z "$ZIP" ]; then echo "No .zip found in the repo root. Upload CircleSearch.zip to the root."; exit 1; fi
-          echo "Using $ZIP"
+          BEST=""
+          BEST_T=0
+          while IFS= read -r f; do
+            t=$(git log -1 --format=%ct -- "$f" 2>/dev/null || echo 0)
+            [ -z "$t" ] && t=0
+            if [ -z "$BEST" ] || [ "$t" -ge "$BEST_T" ]; then BEST="$f"; BEST_T="$t"; fi
+          done < <(find . -maxdepth 1 -type f -iname '*circle*.zip' | sed 's|^\./||')
+
+          if [ -z "$BEST" ]; then
+            echo "::error::No zip with 'circle' in its name found in the repo root. Files here:"
+            ls -la
+            exit 1
+          fi
+          echo "Using zip: $BEST"
+
           mkdir -p "$RUNNER_TEMP/proj"
-          unzip -q -o "$ZIP" -d "$RUNNER_TEMP/proj"
-          SETTINGS=$(find "$RUNNER_TEMP/proj" -name settings.gradle.kts | head -n 1)
-          if [ -z "$SETTINGS" ]; then echo "settings.gradle.kts not found inside the zip"; exit 1; fi
+          unzip -q -o "$BEST" -d "$RUNNER_TEMP/proj"
+
+          SETTINGS=$(find "$RUNNER_TEMP/proj" -name settings.gradle.kts -not -path '*/__MACOSX/*' | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle.kts not found inside $BEST"
+            find "$RUNNER_TEMP/proj" | head -50
+            exit 1
+          fi
           echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+          echo "Project directory: $(dirname "$SETTINGS")"
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      # The runner already has the Android SDK. Writing the license files
+      # directly avoids the interactive sdkmanager prompt.
+      - name: Accept Android licenses
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          mkdir -p "$SDK/licenses"
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "$SDK/licenses/android-sdk-license"
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n" > "$SDK/licenses/android-sdk-preview-license"
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
+      # Retries because the Xposed API repo (api.xposed.info) is sometimes flaky.
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          ok=0
+          for i in 1 2 3; do
+            if gradle assembleDebug --no-daemon --stacktrace; then ok=1; break; fi
+            echo "Build attempt $i failed, retrying in 20s..."
+            sleep 20
+          done
+          [ "$ok" = 1 ] || exit 1
+
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-reports
+          path: ${{ env.PROJECT_DIR }}/app/build/reports
+          if-no-files-found: ignore
 
       - name: Publish release
         env:
@@ -47,9 +101,16 @@ jobs:
         run: |
           set -e
           APK=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" -name '*.apk' | head -n 1)
-          cp "$APK" CircleSearch.apk
+          if [ -z "$APK" ]; then echo "::error::No APK was produced"; exit 1; fi
+
           TAG="v1.0.${{ github.run_number }}"
-          gh release create "$TAG" CircleSearch.apk \
+          cp "$APK" "CircleSearch-$TAG.apk"
+
+          # Allow re-running the same run without a tag clash
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+
+          gh release create "$TAG" "CircleSearch-$TAG.apk" \
             --target "${{ github.sha }}" \
             --title "Circle Search $TAG" \
-            --notes "Auto-built APK. Enable the module in Vector with scope System UI, then restart System UI."
+            --latest \
+            --notes "Auto-built APK. Install it, enable the module in Vector with scope System UI, then restart System UI."
