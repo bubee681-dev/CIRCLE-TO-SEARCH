@@ -2,7 +2,7 @@ name: Build and Release
 
 # Upload a CircleSearch zip (any name containing "circle", e.g. CircleSearch.zip
 # or CircleSearch_1.zip) to the repo root. This workflow unzips it, builds the
-# debug APK and publishes it on the Releases page.
+# APK and publishes it on the Releases page.
 
 on:
   push:
@@ -81,7 +81,7 @@ jobs:
         run: |
           ok=0
           for i in 1 2 3; do
-            if gradle assembleDebug --no-daemon --stacktrace; then ok=1; break; fi
+            if gradle assembleRelease --no-daemon --stacktrace; then ok=1; break; fi
             echo "Build attempt $i failed, retrying in 20s..."
             sleep 20
           done
@@ -100,7 +100,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" -name '*.apk' | head -n 1)
+          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/release" -name '*.apk' | head -n 1)
           if [ -z "$APK" ]; then echo "::error::No APK was produced"; exit 1; fi
 
           TAG="v1.0.${{ github.run_number }}"
